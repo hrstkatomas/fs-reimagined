@@ -1,0 +1,5 @@
+packages:
+  - apps/*
+  - packages/*
+catalog:
+  "@biomejs/biome": ^1.9.4
