@@ -16,5 +16,12 @@
   "devDependencies": {
     "@biomejs/biome": "catalog:",
     "turbo": "^2.9.12"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "lightningcss",
+      "better-sqlite3"
+    ]
   }
 }
