@@ -1,102 +1,119 @@
 # Package: @flash/schema
 
-Protobuf `.proto` definitions and generated TypeScript bindings for everything that crosses an internal boundary.
+Shared shapes for everything that crosses a boundary, defined as **Zod schemas with the TypeScript types inferred from them**. One declaration is the compile-time type *and* the runtime validator, so the two cannot drift ([ADR 0007](../../docs/adr/0007-drop-protobuf-for-json-and-native-rpc.md)).
 
-After the ingestion Worker decodes the provider's JSON at the edge, **every byte that flows between services is Protobuf**: ingestion → DO RPC payloads, DO `state.storage` blobs, WebSocket frames, HTTP polling responses.
+The platform does **not** use Protobuf. Most internal boundaries carry no explicit wire format at all:
 
-## Why Protobuf
+- **Workers RPC** (ingestion → DO, web → DO) serializes arguments via structured clone — plain JS objects ride the wire directly.
+- **DO `state.storage`** persists structured-cloneable values directly — the `MatchState` and event log are stored as objects, not encoded blobs.
 
-- Compact wire format keeps fan-out cheap (millions of clients × small frames).
-- Stable binary shape lets the DO store state as raw bytes — no re-encode on broadcast.
-- Generated TypeScript types give end-to-end type safety from ingestion to UI.
+Only two boundaries cross infrastructure the platform does not control and therefore carry an explicit format — **JSON**:
+
+- **Connector → edge ingress** — the HTTPS POST body (`application/json`).
+- **DO → browser** — WebSocket text frames and the HTTP polling response (`application/json`).
+
+## Why JSON + native objects (not Protobuf)
+
+- No codegen step. `buf` / `protobuf-es` are not dependencies. Editing a shape is editing a Zod schema.
+- Three of four boundaries do zero explicit encode/decode — Workers RPC and DO storage handle them.
+- The wire is human-readable in browser devtools and `wrangler tail`.
+- Browser egress is larger than Protobuf would be; accepted for v1 (see ADR 0007 for the trade-off and the `permessage-deflate` escape hatch).
 
 ## Schema (v1)
 
-```proto
-syntax = "proto3";
+Zod is the source of truth; types are inferred. Illustrative shape:
 
-package flash.match.v1;
+```ts
+import { z } from "zod";
 
-// Top-level state of one match. Stored in the DO, sent over WebSockets,
-// returned by RPC, and decoded by the web client for rendering.
-message MatchState {
-  string match_id = 1;
-  Status status = 2;
-  Team home = 3;
-  Team away = 4;
-  Score score = 5;
-  uint32 minute = 6;          // current match minute, 0 for not-started
-  repeated MatchEvent events = 7;
-  uint64 sequence_number = 8; // monotonic, stamped by the MatchDurableObject
-  uint64 updated_at_ms = 9;   // server-side timestamp
-}
+export const Status = z.enum([
+  "SCHEDULED",
+  "LIVE",
+  "FINISHED",
+  "POSTPONED",
+  "CANCELLED",
+]);
 
-enum Status {
-  STATUS_UNSPECIFIED = 0;
-  SCHEDULED = 1;
-  LIVE = 2;
-  FINISHED = 3;
-  POSTPONED = 4;
-  CANCELLED = 5;
-}
+export const Side = z.enum(["HOME", "AWAY"]);
 
-message Team {
-  string team_id = 1;
-  string name = 2;
-}
+export const EventKind = z.enum([
+  "GOAL",
+  "YELLOW_CARD",
+  "RED_CARD",
+  "SUBSTITUTION",
+]);
 
-message Score {
-  uint32 home = 1;
-  uint32 away = 2;
-}
+export const TeamSchema = z.object({
+  teamId: z.string(),
+  name: z.string(),
+});
 
-message MatchEvent {
-  string event_id = 1;
-  EventKind kind = 2;
-  Side side = 3;             // HOME / AWAY
-  uint32 minute = 4;
-  string player_name = 5;    // scorer / carded / subbed-in
-  string player_off_name = 6; // for substitutions only
-}
+export const ScoreSchema = z.object({
+  home: z.number().int().nonnegative(),
+  away: z.number().int().nonnegative(),
+});
 
-enum EventKind {
-  EVENT_KIND_UNSPECIFIED = 0;
-  GOAL = 1;
-  YELLOW_CARD = 2;
-  RED_CARD = 3;
-  SUBSTITUTION = 4;
-}
+export const MatchEventSchema = z.object({
+  eventId: z.string(),
+  kind: EventKind,
+  side: Side,
+  minute: z.number().int().nonnegative(),
+  playerName: z.string(),
+  playerOffName: z.string().optional(), // substitutions only
+});
 
-enum Side {
-  SIDE_UNSPECIFIED = 0;
-  HOME = 1;
-  AWAY = 2;
-}
+export const MatchStateSchema = z.object({
+  matchId: z.string(),
+  status: Status,
+  home: TeamSchema,
+  away: TeamSchema,
+  score: ScoreSchema,
+  minute: z.number().int().nonnegative(), // current match minute, 0 for not-started
+  events: z.array(MatchEventSchema),
+  updatedAtMs: z.number().int().nonnegative(), // server-side timestamp
+});
+
+export type MatchState = z.infer<typeof MatchStateSchema>;
+export type MatchEvent = z.infer<typeof MatchEventSchema>;
 ```
 
-Field numbers `1-15` (single-byte tags) are reserved for high-frequency fields. New fields added in future versions should start from `10+` to keep hot-path encoding compact.
+The **tile** is the compact scoreboard cell the Day aggregate carries — score, minute, status, no event log. The Day scoreboard read by Home/Calendar is a `MatchTile[]` ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)):
 
-**Sequence numbering.** Flashscore does not provide a per-match sequence number. `sequence_number` is assigned by the `MatchDurableObject` on every accepted state mutation. Clients use it to detect missed updates across WebSocket reconnects.
+```ts
+export const MatchTileSchema = z.object({
+  matchId: z.string(),
+  status: Status,
+  score: ScoreSchema,
+  minute: z.number().int().nonnegative(),
+});
 
-## Code Generation
+export type MatchTile = z.infer<typeof MatchTileSchema>;
+```
 
-- Tool: `buf generate` with `protobuf-es` (Workers-compatible, no Node built-ins).
-- Output: `dist/gen/**` — TypeScript classes plus `encode` / `decode` helpers.
-- The package exports:
-  - Types: `MatchState`, `MatchEvent`, `Status`, `EventKind`, `Side`, `Team`, `Score`.
-  - Helpers: `encodeMatchState(state): Uint8Array`, `decodeMatchState(bytes): MatchState`.
-  - JSON validation helper (`validateProviderPayload(json)`) used by ingestion before mapping to Protobuf.
+A tile carries no team names: Home/Calendar SSR renders names from the Turso fixture row and the poll only refreshes the live overlay. The DayDO stores tiles as native objects (`state.storage`); the poll and SSR cross the DO→browser boundary as JSON (`MatchTile[]`).
+
+Each `MatchState` is a complete snapshot — there is no per-frame ordering metadata. A reconnecting client treats the first frame after reconnect as authoritative and overwrites its cached state ([ADR 0005](../../docs/adr/0005-drop-sequence-number.md)). The DO deduplicates inbound updates using the Connector's `providerEventId` (or a content hash when absent).
+
+> The soccer match-state model (stoppage time, half-time / extra-time / penalties period) is under review separately from this package's format. ADR 0005's Protobuf field-number discipline (`reserved 8;`) no longer applies — Zod has no wire field numbers — but its *intent* carries over: do not silently repurpose the meaning of a removed field when editing a schema.
+
+## Exports
+
+- **Schemas (source of truth):** `MatchStateSchema`, `MatchEventSchema`, `MatchTileSchema`, `TeamSchema`, `ScoreSchema`, `Status`, `EventKind`, `Side`, plus the provider-payload schema.
+- **Inferred types:** `MatchState`, `MatchEvent`, `MatchTile`, `Team`, `Score`, and the enums.
+- **Boundary validators:** `validateProviderPayload(json)` for the fixtures feed, and a parse for the edge-ingress POST body. Both run at **inbound** boundaries only.
+
+Outbound browser frames are produced by platform code and are **not** validated on the way out — the client trusts them and `JSON.parse`s. Internal RPC args are produced by platform code and carried by structured clone — they rely on the inferred TS types, not a runtime parse.
 
 ## Versioning
 
-- The `package flash.match.v1` namespace pins v1. Breaking changes require `v2/` alongside `v1/`.
-- Workers/DOs must be capable of reading **previous-version** payloads during a rolling deploy. Practical rule: never remove or renumber a field; deprecate instead.
+- Breaking changes ship a parallel schema set; Workers/DOs must read previous-version payloads during a rolling deploy.
+- Practical rule: add fields as optional; do not change the meaning of an existing field.
 
 ## What This Package Does Not Do
 
-- It does not perform network I/O. It only defines wire shapes and encode/decode functions.
+- It does not perform network I/O. It defines shapes and validators only.
 - It does not validate domain logic (e.g. "score can only increase"). That belongs in the DO.
 
 ## Integration Points
 
-- **Used by:** `@flash/ingestion` (encode from provider JSON), `@flash/durable-objects` (store + broadcast), `@flash/web` (decode for SSR and client cache).
+- **Used by:** `@flash/ingestion` (validate provider JSON + ingress body), `@flash/durable-objects` (typed `MatchState` in MatchDO, `MatchTile` in DayDO; store + broadcast), `@flash/web` (typed SSR + client cache; `MatchTile[]` for the day scoreboard).

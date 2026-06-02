@@ -37,6 +37,7 @@ Live state never lives here. The `MatchDurableObject` is the source of truth whi
   home_team_id: string;
   away_team_id: string;
   start_time: number;  // unix ms, indexed
+  provider_day: string;// provider's day bucket (YYYY-MM-DD); the match's canonical day. ADR 0008
   status: 'SCHEDULED' | 'LIVE' | 'FINISHED' | 'POSTPONED' | 'CANCELLED';
   home_score: number;
   away_score: number;
@@ -58,7 +59,8 @@ Live state never lives here. The `MatchDurableObject` is the source of truth whi
 
 ### Indexes
 
-- `matches(start_time)` — calendar queries (today, ±N days).
+- `matches(provider_day, start_time)` — Home/Calendar day queries keyed by the canonical provider day, ordered by kickoff. Keeps the SSR fixture list on the same day bucket as the DayDO overlay ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
+- `matches(start_time)` — cross-day range scans (±N days).
 - `matches(league_id, start_time)` — per-league listings (future).
 - `matches(status, start_time)` — quickly find live and upcoming matches.
 - `match_events(match_id, minute)` — render the incident list for a finished match in order.
@@ -67,8 +69,8 @@ Live state never lives here. The `MatchDurableObject` is the source of truth whi
 
 | Caller                      | Query                                                                                  |
 | --------------------------- | -------------------------------------------------------------------------------------- |
-| `@flash/web` SSR `/`        | `matches` where `start_time` in today's window, ordered by `start_time`.               |
-| `@flash/web` SSR `/calendar`| `matches` where `start_time` in `[date 00:00, date 23:59]`.                            |
+| `@flash/web` SSR `/`        | `matches` where `provider_day = today`, ordered by `start_time` (merged with the DayDO live overlay — ADR 0008). |
+| `@flash/web` SSR `/calendar`| `matches` where `provider_day = :date`, ordered by `start_time`.                       |
 | `@flash/web` SSR `/match/:id` (finished) | `matches.findFirst({id})` + `match_events.findMany({match_id})`.            |
 | `@flash/ingestion` fixture cron | Upsert `leagues`, `teams`, `matches` from Flashscore per-day feed (−7…+7).         |
 | `@flash/ingestion` retention cron | Delete `match_events` for matches whose `start_time` is older than `now − 7 days`. |
