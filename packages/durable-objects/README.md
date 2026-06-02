@@ -4,6 +4,7 @@ Defines the platform's two Durable Objects:
 
 - **`MatchDurableObject`** — the live engine. One instance per live match (`idFromName(matchId)`); owns full per-match state and the browser WebSockets.
 - **`DayDurableObject`** — the day scoreboard read-model. One instance per match day (`idFromName("day:<providerDate>")`); holds a compact tile per match and serves Home/Calendar ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
+- **`PurgeCoordinatorDurableObject`** — the cache-purge write-sink. A singleton (`idFromName("purge:global")`) that batches `match:<id>` cache-tag purges into rate-respecting Cloudflare purge-by-tag calls. Best-effort over the match route's short-TTL floor ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)).
 
 The bulk of this document describes `MatchDurableObject`; `DayDurableObject` is described in its own section below.
 
@@ -15,14 +16,14 @@ The DO is:
 
 - the **single source of truth** for the current state of a live match,
 - the **WebSocket origin** for every client watching that match,
-- the **publisher** that purges Cloudflare edge cache when state changes,
+- the **publisher** that marks the match's cache tag dirty on the purge coordinator when state changes ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)),
 - the **sole writer** of every Turso row touched during a match's live lifetime: the `SCHEDULED → LIVE` flip on the first event, and the final snapshot + event log on `LIVE → FINISHED` (see [ADR 0002](../../docs/adr/0002-matchdo-owns-status-transitions.md)).
 
 ## Bindings
 
 - `state.storage` — embedded SQLite for the DO. Holds the canonical `MatchState` and the event log.
 - `DB` — `@flash/db` Drizzle/Turso client for the post-match flush.
-- `CACHE_PURGE_TOKEN` — Cloudflare API token used to purge cache by tag.
+- `PURGE_DO` — `DurableObjectNamespace` for `PurgeCoordinatorDurableObject`. MatchDO calls `markDirty("match:<id>")` instead of purging the Cloudflare API directly; the coordinator owns the API token and the rate budget ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)).
 - `DAY_DO` — `DurableObjectNamespace` for `DayDurableObject`. Used to push the match's tile into the day scoreboard on each change ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
 
 ## State Model
@@ -64,11 +65,11 @@ class MatchDurableObject {
 4. Merge the update into `match_state`. Append to the event log.
 5. Persist the new snapshot and any new events to `state.storage` (structured objects).
 6. Broadcast the new `MatchState` as a JSON text frame to every attached WebSocket. (Each frame is a full snapshot; no per-frame counter — [ADR 0005](../../docs/adr/0005-drop-sequence-number.md).)
-7. Fire off a Cloudflare cache-tag purge for `match:<matchId>`. No `day:<YYYY-MM-DD>` purge — Home and Calendar are TTL-cached only ([ADR 0003](../../docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)).
+7. Mark the match's cache tag dirty via the purge coordinator: `` env.PURGE_DO.get(env.PURGE_DO.idFromName("purge:global")).markDirty(`match:${matchId}`) ``. Best-effort and batched — the coordinator coalesces repeat events for the same match into one purge and respects the account purge-rate budget ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)). No `day:<YYYY-MM-DD>` purge — Home and Calendar are TTL-cached only ([ADR 0003](../../docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)).
 8. Push the match's tile into the day scoreboard: `env.DAY_DO.get(env.DAY_DO.idFromName("day:" + providerDate)).updateTile(matchId, { matchId, score, minute, status })`. The `providerDate` is read from the DO's own state (set at `initialize`/first event from the `matches` row). Tile only — no event log ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
 9. Return `{ accepted: true }`.
 
-The cache purge, the DayDO tile push, and the lifetime-first status flip on Turso (when applicable) are all issued via `ctx.waitUntil(...)` so none slows the hot path. The Turso flip is best-effort with respect to a single attempt; the idempotent `WHERE` clause means a failed attempt retries naturally on the next event. The DayDO push is likewise best-effort per event — a dropped tile self-heals on the next accepted update, and the ~2–3 s poll TTL already bounds grid freshness.
+The coordinator `markDirty` call, the DayDO tile push, and the lifetime-first status flip on Turso (when applicable) are all issued via `ctx.waitUntil(...)` so none slows the hot path. The Turso flip is best-effort with respect to a single attempt; the idempotent `WHERE` clause means a failed attempt retries naturally on the next event. The DayDO push is likewise best-effort per event — a dropped tile self-heals on the next accepted update, and the ~2–3 s poll TTL already bounds grid freshness.
 
 ## WebSocket Flow (Hibernation API)
 
@@ -109,11 +110,11 @@ On receipt of the terminal-status event, the DO executes a strictly ordered hand
 
 1. Set in-memory `status = FINISHED`.
 2. `await` a single Turso transaction: upsert the final snapshot into `matches` (id, score, status, last_minute, updated_at) and bulk-insert the full event log into `match_events`. If the transaction fails, schedule a retry via `state.storage.setAlarm()` with exponential backoff (e.g. 5s, 30s, 5m, 30m) and stop here — steps 3–5 do not run on this attempt.
-3. `ctx.waitUntil(purge('match:<matchId>'))`. No day tag is purged ([ADR 0003](../../docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)). Also push one final tile to the DayDO with `status: FINISHED` and the terminal score, so the day scoreboard shows the final result for the rest of the match day ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
+3. `` ctx.waitUntil(env.PURGE_DO.get(env.PURGE_DO.idFromName("purge:global")).markDirty(`match:${matchId}`)) `` — best-effort, does not gate the close ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md), amending [ADR 0006](../../docs/adr/0006-finished-match-handoff.md)). No day tag is purged ([ADR 0003](../../docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)). Also push one final tile to the DayDO with `status: FINISHED` and the terminal score, so the day scoreboard shows the final result for the rest of the match day ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
 4. Iterate every hibernated WebSocket and call `ws.close(1000, 'finished')`.
 5. Write the tombstone and delete the live state: `state.storage.put('__tombstone', { status: 'FINISHED', flushed_at_ms })`, then `state.storage.delete('__match_state')` and equivalent for the event log keys.
 
-The ordering — commit, then purge, then close — is the property the README is making a promise about. Inverting any of these creates an observable inconsistency window the rest of the platform is not designed to tolerate.
+The ordering — commit, then close — is the property the README is making a promise about; the purge is best-effort and no longer part of the ordered handoff ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)). Inverting commit and close still creates an observable inconsistency window the rest of the platform is not designed to tolerate.
 
 ### Post-finish
 
@@ -156,21 +157,88 @@ class DayDurableObject {
 
 A DayDO for a date that has left the calendar window is swept alongside the rest of the window's retention; an old day's scoreboard should not linger.
 
+## PurgeCoordinatorDurableObject
+
+The cache-purge write-sink. **One singleton instance**, addressed by `idFromName("purge:global")`. It exists because Cloudflare's purge-by-tag API is rate-limited by an account-wide token bucket (Free: 5 requests/min, 100 tags/request); one direct purge per match event is non-viable on Free. The coordinator coalesces per-event `match:<id>` purges into batched, rate-respecting calls ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)).
+
+It is domain-agnostic: it batches opaque cache **tags**, knows nothing about matches, holds no WebSockets, reads no Turso, and broadcasts nothing. Its only outbound call is the Cloudflare purge-by-tag API.
+
+**Contract:** purge is best-effort acceleration over a TTL floor. The `/match/:id` route is short-TTL cached while `LIVE`; that TTL is the correctness backstop. A delayed or dropped purge costs at most one extra TTL of staleness. Purge is never required for correctness.
+
+### Bindings
+
+- `state.storage` — embedded SQLite holding `pending` and `bucket` (below).
+- `CACHE_PURGE_TOKEN` — Cloudflare API token used to purge cache by tag. Owned here, not by MatchDO.
+
+### State
+
+- `pending` — an ordered `Set<string>` of dirty tags. Dedup is automatic; insertion order lets the oldest drop first. Capped at `PURGE_MAX_PENDING` (default 500); beyond the cap the oldest tags fall off and rely on their TTL.
+- `bucket` — `{ tokens: number, lastRefillMs: number }`, a local model of Cloudflare's account-wide purge token bucket, used to self-throttle so the coordinator never receives a `429` under normal operation.
+
+### RPC Methods
+
+```ts
+class PurgeCoordinatorDurableObject {
+  // Caller -> Coordinator. Mark a cache tag dirty. Fire-and-forget (waitUntil).
+  // Deduped: marking the same tag N times before a flush costs one purge.
+  markDirty(tag: string): Promise<void>;
+}
+```
+
+`markDirty(tag)` adds the tag to `pending` (enforcing the cap) and, if no flush alarm is currently scheduled, arms one at `now + PURGE_FLUSH_INTERVAL_MS`.
+
+### Flush loop (`alarm()`)
+
+1. **Refill:** `tokens = min(PURGE_BUCKET_MAX, tokens + (now - lastRefillMs) / 1000 * PURGE_REFILL_PER_SEC)`; set `lastRefillMs = now`. Fractional tokens accumulate; a flush needs `tokens >= 1`.
+2. **Flush while able:** while `tokens >= 1` and `pending` is non-empty, pop up to `PURGE_TAGS_PER_REQUEST` (100) oldest tags and issue one purge-by-tag call, `tokens -= 1`. Tags leave `pending` only on success.
+3. **Reschedule:** if `pending` is non-empty, set the next alarm; if empty, set none — the DO evicts and scales to zero until the next `markDirty`.
+
+On `429`, set `tokens = 0` and re-queue the popped batch to the front of `pending`; the live rejection resynchronises the local model. On other `5xx`/network errors, drop the batch (`console.error`) and rely on the TTL.
+
+### Configuration
+
+All tunables are environment variables — a Free → paid-tier move is a config change, not code:
+
+| Var | Free default | Meaning |
+| --- | --- | --- |
+| `PURGE_BUCKET_MAX` | 25 | local bucket ceiling |
+| `PURGE_REFILL_PER_SEC` | 0.0833 (≈ 5/min) | token refill rate, tokens/second |
+| `PURGE_FLUSH_INTERVAL_MS` | 1000 | alarm cadence |
+| `PURGE_MAX_PENDING` | 500 | pending-set cap before oldest drops |
+| `PURGE_TAGS_PER_REQUEST` | 100 | Cloudflare hard max; do not exceed |
+
+### Retention
+
+None. The coordinator is a singleton and always relevant; it self-evicts when `pending` is empty. No retention sweep is needed.
+
+### Observability
+
+Per flush, emit one structured log so Free-budget saturation is visible in Workers Logs:
+
+```ts
+console.log(JSON.stringify({
+  event: "purge_flush", flushed, dropped_overflow, bucket_tokens, purge_429,
+}));
+```
+
 ## What This Package Does Not Do
 
 - It does not query the provider. All inbound data comes from `@flash/ingestion` (MatchDO) or from a MatchDO (DayDO).
 - It does not render HTML. The web app reads state via RPC and renders on its own.
 - It does not authenticate clients. Public read access; clients are anonymous.
 - A `MatchDurableObject` does not coordinate across matches — each is isolated to one `match_id`. Cross-match aggregation is the `DayDurableObject`'s sole job, and even then only as a passive scoreboard, never as a controller of match state.
+- The `PurgeCoordinatorDurableObject` does not render, authenticate, read Turso, or hold WebSockets. It batches opaque cache tags and calls the Cloudflare purge API — nothing else.
 
 ## Integration Points
 
 - **Inputs:**
   - *MatchDO:* RPC from `@flash/ingestion`'s edge ingress (`applyUpdate`, optional `initialize`); RPC from `@flash/web` (`getState`, the `/match/:matchId` SSR path only); WebSocket upgrades and HTTP polls from clients via `@flash/web`.
   - *DayDO:* `updateTile` RPC from MatchDOs; `getDay` RPC from `@flash/web` (the day poll endpoint and Home/Calendar SSR — [ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
+  - *PurgeCoordinator:* `markDirty(tag)` RPC from MatchDOs (hot path and finish sequence — [ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)).
 - **Outbound:**
-  - *MatchDO:* Cloudflare Cache API tag purges (`match:<id>` only); Drizzle/Turso writes via `@flash/db` (status flip + post-match flush); `updateTile` RPC to `DayDO`.
+  - *MatchDO:* `markDirty("match:<id>")` RPC to the `PurgeCoordinator` ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)); Drizzle/Turso writes via `@flash/db` (status flip + post-match flush); `updateTile` RPC to `DayDO`.
   - *DayDO:* none — it is a leaf read-model.
+  - *PurgeCoordinator:* Cloudflare Cache API tag purges only.
   - Typed shapes via `@flash/schema` (`MatchState`, `MatchTile`).
 
 ## Open Questions
