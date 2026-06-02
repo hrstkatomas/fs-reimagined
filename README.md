@@ -22,13 +22,13 @@ Anything outside this scope (accounts, push notifications, multi-sport, lineups,
 | ------------- | ------------------------- | ----------------------------------------------------------------------------------------- |
 | Framework     | TanStack Start            | SSR + client hydration with the same React component tree. SEO-ready first paint.         |
 | Compute       | Cloudflare Workers        | Globally-distributed execution. Scale-to-zero billing. Native bindings to DOs and Turso.  |
-| Live engine   | Durable Objects (DO)      | `MatchDO`: one per live match — canonical state, browser WebSockets, cache purges. `DayDO`: one per day — compact scoreboard read-model for Home/Calendar ([ADR 0008](./docs/adr/0008-day-do-read-model-and-cached-poll.md)). |
+| Live engine   | Durable Objects (DO)      | `MatchDO`: one per live match — canonical state, browser WebSockets, dirty-tag marking. `DayDO`: one per day — compact scoreboard read-model for Home/Calendar ([ADR 0008](./docs/adr/0008-day-do-read-model-and-cached-poll.md)). `PurgeCoordinator`: singleton — batches cache-tag purges within the account purge-rate budget ([ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md)). |
 | Wire format   | JSON + native objects     | JSON only at the wire boundaries (Connector POST, browser WS/poll). RPC + DO storage pass native objects via structured clone — no explicit codec ([ADR 0007](./docs/adr/0007-drop-protobuf-for-json-and-native-rpc.md)). |
 | Service comm. | Workers RPC               | Typed method calls between Workers and DOs. Plain JS objects ride the wire via structured clone. No HTTP serialization on the hot path. |
 | Boundary types| Zod                       | Single source of truth: schema → inferred TS type → runtime validator at inbound boundaries ([ADR 0007](./docs/adr/0007-drop-protobuf-for-json-and-native-rpc.md)). |
 | Transport     | WebSocket (match detail) + cached poll (Home/Calendar) | `/match/:id` holds one hibernatable WebSocket to its MatchDO (DO sleeps while idle). Home/Calendar hold no connection — they poll a short-TTL day endpoint, edge-cached ([ADR 0008](./docs/adr/0008-day-do-read-model-and-cached-poll.md)). |
 | Fallback      | DO HTTP polling           | If the match-detail WebSocket fails, the client polls the MatchDO's `fetch()` endpoint for the same JSON state. |
-| Edge cache    | Cloudflare Cache API + tags | SSR HTML cached at the edge, purged by the DO on score/incident events.                  |
+| Edge cache    | Cloudflare Cache API + tags | SSR HTML cached at the edge. `/match/:id` invalidated by best-effort `match:<id>` tag purges, coalesced through the purge coordinator ([ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md)); Home/Calendar TTL-only. |
 | Cold storage  | Turso (libSQL)            | Multi-region replicated SQLite for fixtures, leagues, teams, and finished match history. |
 
 ## System Interconnection
@@ -58,7 +58,7 @@ Anything outside this scope (accounts, push notifications, multi-sport, lineups,
                    │             providerEventId)             │ LIVE → FINISHED.
                    ▼                                          │ See ADR 0002.
         ┌─────────────────────┐                               │
-        │ MatchDurableObject  │──── cache-tag purge ──────────┤
+        │ MatchDurableObject  │──── markDirty(tag) ───────────┤
         │   (1 per match_id)  │     (`match:<id>` only;       │
         │ ┌─────────────────┐ │      no day tag — ADR 0003)   │
         │ │ MatchState      │ │                               │
@@ -90,6 +90,8 @@ Anything outside this scope (accounts, push notifications, multi-sport, lineups,
                  Browser
 ```
 
+> Cache purges are not issued directly by MatchDO. Each MatchDO calls `PurgeCoordinator.markDirty("match:<id>")`; the singleton coordinator coalesces and rate-limits the actual Cloudflare purge-by-tag calls ([ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md)).
+
 ### 1. Ingestion (the pulse)
 
 - The live subscription to Flashscore lives off-platform in the **Connector** (single Node service on a small VM / container). The Connector decodes Flashscore's proprietary live wire format, re-encodes each update as JSON, and HMAC-signs an HTTPS POST to `@flash/ingestion`'s edge ingress route ([ADR 0001](./docs/adr/0001-off-platform-connector.md), [ADR 0007](./docs/adr/0007-drop-protobuf-for-json-and-native-rpc.md)).
@@ -100,10 +102,10 @@ Anything outside this scope (accounts, push notifications, multi-sport, lineups,
 
 - Each live match has exactly one `MatchDurableObject`, addressed by `idFromName(match_id)`.
 - The DO holds the current `MatchState` as a structured object in its embedded SQLite (`state.storage`) and keeps the most recent events in RAM for fast catch-up.
-- Every accepted `applyUpdate`: persists the new snapshot to `state.storage`, broadcasts the new `MatchState` over all attached WebSockets (JSON text frame), purges `match:<id>` from the Cloudflare cache (no `day:<YYYY-MM-DD>` purge — [ADR 0003](./docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)), and pushes a compact tile to the day's `DayDurableObject` ([ADR 0008](./docs/adr/0008-day-do-read-model-and-cached-poll.md)). The purge and tile push run under `ctx.waitUntil`, off the hot path.
+- Every accepted `applyUpdate`: persists the new snapshot to `state.storage`, broadcasts the new `MatchState` over all attached WebSockets (JSON text frame), marks `match:<id>` dirty on the purge coordinator (best-effort, coalesced — [ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md); no `day:<YYYY-MM-DD>` purge — [ADR 0003](./docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)), and pushes a compact tile to the day's `DayDurableObject` ([ADR 0008](./docs/adr/0008-day-do-read-model-and-cached-poll.md)). The dirty-mark and tile push run under `ctx.waitUntil`, off the hot path.
 - A second DO type, the **`DayDurableObject`**, holds one compact tile (`{ score, minute, status }`) per match for a given match day. It is a passive read-model: fed by MatchDOs, read by Home/Calendar, holding no WebSockets and broadcasting nothing. Viewer fan-out on day pages is absorbed by the edge cache in front of the poll, not by this DO ([ADR 0008](./docs/adr/0008-day-do-read-model-and-cached-poll.md)).
 - **No per-event mid-match Turso writes.** Two bounded once-per-match transitions are written by the DO ([ADR 0002](./docs/adr/0002-matchdo-owns-status-transitions.md)): the `SCHEDULED → LIVE` flip on the first event of the DO's lifetime, and the final snapshot + event log on `LIVE → FINISHED`.
-- The finish handoff is strictly ordered **commit → purge → close**, after which the DO writes a tombstone and drops the live state. Subsequent WebSocket upgrades for that `match_id` return `410 Gone` ([ADR 0006](./docs/adr/0006-finished-match-handoff.md)). The tombstone is swept by the retention cron after the calendar window.
+- The finish handoff is ordered **commit → close** (the `match:<id>` purge is best-effort via the coordinator and no longer gates the close — [ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md)), after which the DO writes a tombstone and drops the live state. Subsequent WebSocket upgrades for that `match_id` return `410 Gone` ([ADR 0006](./docs/adr/0006-finished-match-handoff.md)). The tombstone is swept by the retention cron after the calendar window.
 
 ### 3. SSR + hydration (the handoff)
 
@@ -119,7 +121,7 @@ Anything outside this scope (accounts, push notifications, multi-sport, lineups,
 | ------------------------ | --------------------------- | ------------------------------------------------------------------------ |
 | `@flash/web`             | `apps/web`                  | TanStack Start app on Cloudflare Workers. SSR + hydrated client.         |
 | `@flash/ingestion`       | `packages/ingestion`        | Worker for provider webhooks, scheduled fixture sync, and RPC-to-DO.     |
-| `@flash/durable-objects` | `packages/durable-objects`  | `MatchDurableObject`: live state, WebSockets, cache purge, Turso flush. `DayDurableObject`: per-day scoreboard read-model for Home/Calendar. |
+| `@flash/durable-objects` | `packages/durable-objects`  | `MatchDurableObject`: live state, WebSockets, dirty-tag marking, Turso flush. `DayDurableObject`: per-day scoreboard read-model for Home/Calendar. `PurgeCoordinatorDurableObject`: singleton cache-tag purge coalescer. |
 | `@flash/db`              | `packages/db`               | Drizzle ORM schema + Turso client. Fixtures, leagues, teams, history.    |
 | `@flash/schema`          | `packages/schema`           | Zod schemas for boundary shapes; TS types inferred, validators for inbound boundaries. |
 
@@ -131,8 +133,8 @@ The monorepo is managed with Turborepo. Service-to-service wiring uses Cloudflar
 2. **WebSocket Hibernation for clients.** The DO uses the Hibernation API for **inbound** browser WebSockets: connections persist while the DO is evicted from memory. Billable CPU time accrues only when an event wakes the DO.
 3. **RPC-first internal communication.** All Worker-to-Worker and Worker-to-DO calls use Workers RPC with typed stubs. Plain JS objects ride along via structured clone — no explicit codec. No internal `fetch()` on the hot path.
 4. **JSON at the wire boundaries, native objects everywhere else.** Provider frames are decoded once at the Connector and re-encoded as JSON for the edge-ingress POST. Inside the platform, RPC payloads and DO `state.storage` are native objects (structured clone). Browser WebSocket frames and poll responses are JSON. `@flash/schema`'s Zod schemas are the single source of truth for boundary shapes, with TS types inferred and runtime validation at inbound boundaries only. Each `MatchState` frame is a complete snapshot, with no per-frame ordering metadata ([ADR 0005](./docs/adr/0005-drop-sequence-number.md), [ADR 0007](./docs/adr/0007-drop-protobuf-for-json-and-native-rpc.md)).
-5. **MatchDO owns every live-match write.** All Turso writes during a match's live lifetime (the `SCHEDULED → LIVE` flip and the post-match flush) and all cache purges (`match:<id>` only) happen inside the `MatchDurableObject`. Edge ingress is a thin verify-and-forward Worker. The finish sequence is strictly ordered **commit → purge → close**, followed by a tombstone that causes subsequent WebSocket upgrades to return `410 Gone` ([ADR 0002](./docs/adr/0002-matchdo-owns-status-transitions.md), [ADR 0006](./docs/adr/0006-finished-match-handoff.md)).
-6. **Edge cache: tagged for the page that needs precise invalidation, TTL-only everywhere else.** `/match/:matchId` uses `match:<id>` tags. Home, Calendar, and the day-scores poll use a short TTL (~2–3s) with no `Cache-Tag` — live freshness on day-scoped pages comes from the cached poll, not from purging shared tags ([ADR 0003](./docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)).
+5. **MatchDO owns every live-match write.** All Turso writes during a match's live lifetime (the `SCHEDULED → LIVE` flip and the post-match flush) and all cache-tag dirty-marking (`match:<id>` only) happen inside the `MatchDurableObject`; the actual purge is issued by the singleton `PurgeCoordinator` ([ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md)). Edge ingress is a thin verify-and-forward Worker. The finish sequence is ordered **commit → close** (purge best-effort via the coordinator), followed by a tombstone that causes subsequent WebSocket upgrades to return `410 Gone` ([ADR 0002](./docs/adr/0002-matchdo-owns-status-transitions.md), [ADR 0006](./docs/adr/0006-finished-match-handoff.md), [ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md)).
+6. **Edge cache: tagged for the page that needs precise invalidation, TTL-only everywhere else; purges coalesced.** `/match/:matchId` uses `match:<id>` tags, invalidated by best-effort purges that MatchDO routes through a singleton `PurgeCoordinator` to stay within the account purge-rate budget ([ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md)). Home, Calendar, and the day-scores poll use a short TTL (~2–3s) with no `Cache-Tag` — live freshness on day-scoped pages comes from the cached poll, not from purging shared tags ([ADR 0003](./docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)). Live freshness never depends on a purge landing — the TTL is the floor.
 7. **Day-scoped pages read a per-day aggregate, not a fan-out.** Home and Calendar SSR merge the Turso fixture list with a single `DayDurableObject.getDay()` read, and after hydration a short-TTL cached poll keeps the grid fresh — no per-tile WebSocket, no SSR fan-out to individual MatchDOs. The DayDO is a read-model (no connections, no broadcast), so the edge cache absorbs viewer fan-out and no sharding is needed for v1. `/match/:matchId` keeps its single per-match WebSocket ([ADR 0008](./docs/adr/0008-day-do-read-model-and-cached-poll.md), superseding [ADR 0004](./docs/adr/0004-home-ssr-reads-turso-only.md)).
 
 ## Observability
@@ -160,6 +162,7 @@ Cross-cutting architectural decisions live in [docs/adr/](./docs/adr). Each ADR 
 - [ADR 0006](./docs/adr/0006-finished-match-handoff.md) — Finished-match handoff ordering, tombstone, and `410 Gone`
 - [ADR 0007](./docs/adr/0007-drop-protobuf-for-json-and-native-rpc.md) — Drop Protobuf: native objects over RPC/storage, JSON at the wire boundaries, Zod for shapes
 - [ADR 0008](./docs/adr/0008-day-do-read-model-and-cached-poll.md) — Day Durable Object read-model + cached poll for Home/Calendar; retire per-tile WebSocket fan-out
+- [ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md) — Coalescing purge coordinator; cache purges are best-effort over a TTL floor
 
 Canonical terminology used across the repo (Connector, Edge ingress, MatchDO, Live tile, Resync, etc.) is defined in [CONTEXT.md](./CONTEXT.md).
 
