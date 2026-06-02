@@ -13,7 +13,7 @@ User-facing web application. SEO-friendly SSR followed by real-time hydration.
   - `MATCH_DO` — `DurableObjectNamespace` for `MatchDurableObject` (RPC stub + WebSocket origin for `/match/:matchId`).
   - `DAY_DO` — `DurableObjectNamespace` for `DayDurableObject` (RPC stub for the day scoreboard; SSR + poll reads — [ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
   - `DB` — `@flash/db` Drizzle client connected to Turso for fixture/history reads.
-- **Caching:** Cloudflare Cache API. The `match:<id>` tag is used on the match-detail route only; Home, Calendar, and the day-scores poll are cached with a short TTL (~2–3 s) and no `Cache-Tag` header (see [ADR 0003](../../docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)). The short TTL on the poll is the edge-cache shield that decouples DayDO read load from viewer count ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)).
+- **Caching:** Cloudflare Cache API. The `match:<id>` tag is used on the match-detail route only; Home, Calendar, and the day-scores poll are cached with a short TTL (~2–3 s) and no `Cache-Tag` header (see [ADR 0003](../../docs/adr/0003-no-day-cache-tag-on-home-and-calendar.md)). The short TTL on the poll is the edge-cache shield that decouples DayDO read load from viewer count ([ADR 0008](../../docs/adr/0008-day-do-read-model-and-cached-poll.md)). The `match:<id>` tag is purged best-effort and coalesced through the `PurgeCoordinator` DO, not by MatchDO directly ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)); the route's short TTL is the freshness floor regardless of whether a purge has landed.
 
 ## Pages
 
@@ -32,7 +32,7 @@ Home and Calendar SSR call the **DayDurableObject** once (`getDay()`) for the li
 3. For `/match/:matchId`: if status is `LIVE`, call `MATCH_DO.get(id).getState()` via RPC (returns a typed `MatchState` object — no decode step). If status is `SCHEDULED` or `FINISHED`, read from Turso via `@flash/db`.
 4. Render HTML.
 5. Write the response into the Cloudflare cache via `caches.default.put()`, setting `Cache-Control` (and, on `/match/:matchId` only, `Cache-Tag`) headers appropriate for the route (see table above).
-6. Subsequent requests are served from the edge cache until a tag is purged by the DO (match-detail) or the TTL elapses (Home, Calendar).
+6. Subsequent requests are served from the edge cache until the TTL elapses, or — on `/match/:matchId` — until the best-effort, coalesced `match:<id>` purge lands ([ADR 0009](../../docs/adr/0009-coalescing-purge-coordinator.md)). Because the purge is best-effort, the TTL is always the freshness floor.
 
 ## Hydration Flow
 
