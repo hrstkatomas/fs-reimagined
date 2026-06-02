@@ -18,7 +18,7 @@ A public Cloudflare Worker route, part of `@flash/ingestion`, that receives HMAC
 
 ### Match Durable Object (MatchDO)
 
-The per-match Durable Object that owns the canonical state of a live match, fans state out to browser WebSockets, purges edge cache on state change, and flushes the final snapshot to Turso on transition to `FINISHED`. One instance per `match_id`.
+The per-match Durable Object that owns the canonical state of a live match, fans state out to browser WebSockets, marks the match's edge-cache tag dirty on the purge coordinator on state change, and flushes the final snapshot to Turso on transition to `FINISHED`. One instance per `match_id`.
 
 ### Day Durable Object (DayDO)
 
@@ -39,3 +39,15 @@ A small card rendered on Home (`/`) and Calendar (`/calendar/:date`) that summar
 ### Resync
 
 A full-snapshot push from the Connector to a `MatchDurableObject` after the Connector reconnects to the provider stream. Carried as a normal `applyUpdate` envelope; treated by the MatchDO as authoritative, overwriting any state held since the last frame from the live stream.
+
+### Purge coordinator
+
+The singleton Durable Object (`PurgeCoordinatorDurableObject`, `idFromName("purge:global")`) that batches `match:<id>` cache-tag purges into rate-respecting Cloudflare purge-by-tag calls. Domain-agnostic: it batches opaque cache tags, holds no match state and no WebSockets. Fed by `markDirty` calls from each MatchDO. One instance for the whole platform ([ADR 0009](./docs/adr/0009-coalescing-purge-coordinator.md)).
+
+### Dirty tag
+
+A cache tag (e.g. `match:<id>`) whose underlying edge content has changed and should be purged. MatchDO marks a tag dirty via the purge coordinator rather than purging directly; the coordinator deduplicates and batches dirty tags before calling the Cloudflare purge API.
+
+### Best-effort purge
+
+The platform's cache-purge guarantee: a purge accelerates edge freshness when the account purge-rate budget allows, but is never required for correctness. The short TTL on cached routes is the floor — a delayed or dropped purge costs at most one extra TTL of staleness. The basis for running on Cloudflare's Free purge budget.
